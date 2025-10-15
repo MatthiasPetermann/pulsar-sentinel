@@ -1,4 +1,3 @@
-// main.go
 package main
 
 import (
@@ -16,62 +15,59 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
-
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 //
-// ================================
-// CLI FLAGS (flag, not Cobra)
-// ================================
-// Mirrors the Rust clap config.
+// ==========================================
+// CLI FLAGS
+// ==========================================
 //
 
 var (
-	// Required
-	flagPriority int
-
-	// Ports
-	flagPort     int
-	flagHTTPPort int
-
-	// Durations
-	flagHeartbeatInterval time.Duration
-	flagTimeout           time.Duration
-	flagGracePeriod       time.Duration
-	flagFencingCooldown   time.Duration
-
-	// Misc
-	flagQuorumSize int
-	flagDebug      bool
-	flagMulticast  string
-	flagHealthURL  string
+	flagPriority        int
+	flagPort            int
+	flagHTTPPort        int
+	flagHeartbeat       time.Duration
+	flagTimeout         time.Duration
+	flagGrace           time.Duration
+	flagCooldown        time.Duration
+	flagFenceTick       time.Duration
+	flagQuorumSize      int
+	flagMulticast       string
+	flagHealthURL       string
+	flagDebug           bool
 )
 
 func init() {
 	flag.IntVar(&flagPriority, "priority", -1, "Node priority (1 = highest) [REQUIRED]")
 	flag.IntVar(&flagPort, "port", 3001, "UDP port for heartbeats")
-	flag.IntVar(&flagHTTPPort, "http-port", 3000, "HTTP port for metrics & root health endpoint")
+	flag.IntVar(&flagHTTPPort, "http-port", 3000, "HTTP port for metrics & health endpoint")
 
-	flag.DurationVar(&flagHeartbeatInterval, "heartbeat-interval", 5*time.Second, "Interval between heartbeats")
-	flag.DurationVar(&flagTimeout, "timeout", 15*time.Second, "Max age of a heartbeat before node considered dead")
-	flag.DurationVar(&flagGracePeriod, "grace-period", 20*time.Second, "How long a failure must persist before fencing")
-	flag.DurationVar(&flagFencingCooldown, "fencing-cooldown", 60*time.Second, "Cooldown between fencing actions")
+	flag.DurationVar(&flagHeartbeat, "heartbeat-interval", 5*time.Second, "Interval between heartbeats")
+	flag.DurationVar(&flagTimeout, "timeout", 15*time.Second, "Max age of heartbeat before node considered dead")
+	flag.DurationVar(&flagGrace, "grace-period", 20*time.Second, "How long an unhealthy state must persist before fencing")
+	flag.DurationVar(&flagCooldown, "fencing-cooldown", 60*time.Second, "Cooldown between fencing actions")
+	flag.DurationVar(&flagFenceTick, "fence-tick", 5*time.Second, "Evaluation interval for fencing loop")
 
-	flag.IntVar(&flagQuorumSize, "quorum-size", 2, "Minimum healthy nodes required per group")
-	flag.BoolVar(&flagDebug, "debug", false, "Enable debug logging")
-
+	flag.IntVar(&flagQuorumSize, "quorum-size", 2, "Minimum healthy nodes per priority group")
 	flag.StringVar(&flagMulticast, "multicast", "", "Multicast group (e.g. 239.0.0.1). If empty, broadcast is used")
-	flag.StringVar(&flagHealthURL, "healthcheck", "http://localhost:8080/admin/v2/brokers/health", "Healthcheck URL (default: Pulsar broker health endpoint)")
+	flag.StringVar(&flagHealthURL, "healthcheck", "http://localhost:8080/admin/v2/brokers/health", "Healthcheck URL")
+	flag.BoolVar(&flagDebug, "debug", false, "Enable debug logging")
 }
 
 //
-// ================================
-// Cluster Message Structures
-// ================================
+// ==========================================
+// DATA STRUCTURES
+// ==========================================
 //
+
+type HeartbeatData struct {
+	Priority int  `json:"priority"`
+	Healthy  bool `json:"healthy"`
+}
 
 type Message struct {
 	Type string        `json:"type"`
@@ -80,21 +76,10 @@ type Message struct {
 	Data HeartbeatData `json:"data"`
 }
 
-type HeartbeatData struct {
-	Priority int  `json:"priority"`
-	Healthy  bool `json:"healthy"`
-}
-
-//
-// ================================
-// Prometheus Metrics
-// ================================
-//
-
 type Metrics struct {
-	BrokerHealthy prometheus.Gauge     // 1/0
-	GroupNodes    *prometheus.GaugeVec // label: priority
-	FencingActive prometheus.Gauge     // 1/0
+	BrokerHealthy prometheus.Gauge
+	GroupNodes    *prometheus.GaugeVec
+	FencingActive prometheus.Gauge
 }
 
 func newMetrics() Metrics {
@@ -109,68 +94,49 @@ func newMetrics() Metrics {
 		}, []string{"priority"}),
 		FencingActive: promauto.NewGauge(prometheus.GaugeOpts{
 			Name: "sentinel_fencing_active",
-			Help: "Whether this node is currently fenced (1/0)",
+			Help: "Whether fencing is currently active (1/0)",
 		}),
 	}
 }
 
-//
-// ================================
-// Shared State
-// ================================
-//
+type peerInfo struct {
+	hb HeartbeatData
+	ts int64
+}
 
 type State struct {
-	// peers: node -> (heartbeat, ts)
-	peers map[string]struct {
-		hb HeartbeatData
-		ts int64
-	}
-	peersMu sync.Mutex
+	mu sync.Mutex
 
 	priority        int
 	quorumSize      int
 	timeout         time.Duration
-	gracePeriod     time.Duration
-	fencingCooldown time.Duration
+	grace           time.Duration
+	cooldown        time.Duration
+	lastFence       *time.Time
+	unhealthySince  *time.Time
 
-	lastFencing *time.Time
-	lastError   *time.Time
-	errorActive bool
-	stateMu     sync.Mutex // protects lastFencing/lastError/errorActive
+	brokerHealthy bool
+	activeGroup   *int
+	hasMyQuorum   bool
 
 	healthURL string
+	peers     map[string]peerInfo
+	metrics   Metrics
 
-	lastHealth bool // “gate”: whether node is allowed to be healthy by quorum decision
-	isFenced   *bool
-
-	metrics Metrics
-
-	// Commands (match Rust env names)
-	fenceCmd   string // FENCE_COMMAND
-	defenceCmd string // DEFENCE_COMMAND
+	fenceCmd string
 }
 
-func newState(priority, quorumSize int, timeout, grace, cooldown time.Duration, healthURL string, metrics Metrics) *State {
+func newState(prio, quorum int, timeout, grace, cooldown time.Duration, url string, m Metrics) *State {
 	return &State{
-		peers: make(map[string]struct {
-			hb HeartbeatData
-			ts int64
-		}),
-		priority:        priority,
-		quorumSize:      quorumSize,
-		timeout:         timeout,
-		gracePeriod:     grace,
-		fencingCooldown: cooldown,
-		lastFencing:     nil,
-		lastError:       nil,
-		errorActive:     false,
-		healthURL:       healthURL,
-		lastHealth:      true, // initial: allowed healthy until quorum says otherwise
-		isFenced:        nil,  // unknown at startup
-		metrics:         metrics,
-		fenceCmd:        getenvDefault("FENCE_COMMAND", "true"),
-		defenceCmd:      getenvDefault("DEFENCE_COMMAND", "true"),
+		priority:   prio,
+		quorumSize: quorum,
+		timeout:    timeout,
+		grace:      grace,
+		cooldown:   cooldown,
+		healthURL:  url,
+		metrics:    m,
+		peers:      make(map[string]peerInfo),
+		fenceCmd:   getenvDefault("FENCE_COMMAND", "true"),
 	}
 }
 
@@ -181,154 +147,30 @@ func getenvDefault(k, def string) string {
 	return def
 }
 
+//
+// ==========================================
+// UDP HEARTBEAT
+// ==========================================
+//
+
 func (s *State) updatePeer(node string, data HeartbeatData, ts int64) {
-	s.peersMu.Lock()
-	s.peers[node] = struct {
-		hb HeartbeatData
-		ts int64
-	}{hb: data, ts: ts}
-	s.peersMu.Unlock()
+	s.mu.Lock()
+	s.peers[node] = peerInfo{hb: data, ts: ts}
+	s.mu.Unlock()
 }
 
 func (s *State) countHealthy() map[int]int {
 	now := time.Now().Unix()
 	counts := make(map[int]int)
-	s.peersMu.Lock()
+	s.mu.Lock()
 	for _, v := range s.peers {
 		if now-v.ts < int64(s.timeout.Seconds()) && v.hb.Healthy {
 			counts[v.hb.Priority]++
 		}
 	}
-	s.peersMu.Unlock()
+	s.mu.Unlock()
 	return counts
 }
-
-func (s *State) updateMetrics(counts map[int]int) {
-	for prio, cnt := range counts {
-		s.metrics.GroupNodes.WithLabelValues(fmt.Sprintf("%d", prio)).Set(float64(cnt))
-	}
-}
-
-func (s *State) clearError() {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.errorActive {
-		log.Info("Error condition cleared")
-	}
-	s.errorActive = false
-	s.metrics.FencingActive.Set(0)
-}
-
-//
-// ================================
-/* System command helpers */
-// ================================
-//
-
-func runCommand(cmd string) {
-	// mimic Rust: split on whitespace; if empty use true; 30s max
-	parts := strings.Fields(cmd)
-	bin := "true"
-	args := []string{}
-	if len(parts) > 0 {
-		bin = parts[0]
-		args = parts[1:]
-	}
-	done := make(chan struct{})
-	go func() {
-		c := exec.Command(bin, args...)
-		_ = c.Run()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-		// timeout
-	}
-}
-
-func (s *State) fenceNode(reason string) {
-	shouldRun := false
-	// set fence state
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.isFenced != nil && *s.isFenced {
-		log.Debugf("Already fenced, skipping: %s", reason)
-	} else {
-		val := true
-		s.isFenced = &val
-		log.Errorf("Fencing node: %s", reason)
-		s.metrics.FencingActive.Set(1)
-		// immediately reflect as unhealthy in Prometheus
-		s.metrics.BrokerHealthy.Set(0)
-		shouldRun = true
-	}
-	if shouldRun {
-		runCommand(s.fenceCmd)
-	}
-}
-
-func (s *State) defenceNode(reason string) {
-	shouldRun := false
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if s.isFenced != nil && !*s.isFenced {
-		log.Debugf("Already de-fenced, skipping: %s", reason)
-	} else {
-		val := false
-		s.isFenced = &val
-		log.Infof("De-fencing node: %s", reason)
-		s.metrics.FencingActive.Set(0)
-		shouldRun = true
-	}
-	if shouldRun {
-		runCommand(s.defenceCmd)
-	}
-}
-
-//
-// ================================
-// Health Check (Broker)
-// ================================
-//
-
-func (s *State) checkBrokerHealth() bool {
-	// short-circuit: if fenced, always unhealthy
-	s.stateMu.Lock()
-	isFenced := (s.isFenced != nil && *s.isFenced)
-	gateOpen := s.lastHealth
-	s.stateMu.Unlock()
-
-	if isFenced {
-		log.Debug("Skipping broker check: node is fenced")
-		return false
-	}
-	if !gateOpen {
-		log.Debug("Skipping broker check: node marked unhealthy due to lost quorum")
-		return false
-	}
-
-	req, _ := http.NewRequest("GET", s.healthURL, nil)
-	if jwt := os.Getenv("JWT_TOKEN"); jwt != "" {
-		req.Header.Set("Authorization", "Bearer "+jwt)
-	}
-	client := &http.Client{Timeout: 2 * time.Second}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-
-	// Rust version: success if HTTP status is success; no body check.
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
-}
-
-//
-// ================================
-// Messaging (UDP)
-// ================================
-//
 
 func sendMessage(conn *net.UDPConn, addr *net.UDPAddr, msg *Message) {
 	data, _ := json.Marshal(msg)
@@ -340,7 +182,6 @@ func listenHeartbeats(conn *net.UDPConn, st *State) {
 	for {
 		n, _, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			// Typically blocks unless socket is closed.
 			continue
 		}
 		var msg Message
@@ -353,13 +194,145 @@ func listenHeartbeats(conn *net.UDPConn, st *State) {
 	}
 }
 
+//
+// ==========================================
+// HEALTH + QUORUM
+// ==========================================
+//
+
+func (s *State) checkBrokerHealth() bool {
+	req, _ := http.NewRequest("GET", s.healthURL, nil)
+	if jwt := os.Getenv("JWT_TOKEN"); jwt != "" {
+		req.Header.Set("Authorization", "Bearer "+jwt)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+func (s *State) quorumLoop() {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+
+	for range t.C {
+		counts := s.countHealthy()
+		s.metrics.GroupNodes.Reset()
+
+		for p, cnt := range counts {
+			s.metrics.GroupNodes.WithLabelValues(fmt.Sprintf("%d", p)).Set(float64(cnt))
+		}
+
+		// Determine active (lowest) priority group with quorum
+		var active *int
+		for p := 1; p <= 10; p++ {
+			if counts[p] >= s.quorumSize {
+				pp := p
+				active = &pp
+				break
+			}
+		}
+
+		my := s.priority
+		s.mu.Lock()
+		s.activeGroup = active
+		s.hasMyQuorum = counts[my] >= s.quorumSize
+		s.mu.Unlock()
+	}
+}
+
+//
+// ==========================================
+// FENCING LOGIC
+// ==========================================
+//
+
+func runCommand(cmd string) {
+	parts := strings.Fields(cmd)
+	if len(parts) == 0 {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = exec.Command(parts[0], parts[1:]...).Run()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+	}
+}
+
+func (s *State) fenceNow(reason string) {
+	log.Errorf("FENCING triggered: %s", reason)
+	s.metrics.FencingActive.Set(1)
+	runCommand(s.fenceCmd)
+	s.metrics.FencingActive.Set(0)
+	now := time.Now()
+	s.lastFence = &now
+}
+
+func (s *State) fenceLoop() {
+	t := time.NewTicker(flagFenceTick)
+	defer t.Stop()
+
+	for range t.C {
+		s.mu.Lock()
+		active := s.activeGroup
+		shouldFence := false
+
+		// recompute current health flags
+		if !s.brokerHealthy {
+			shouldFence = true
+		}
+		if !s.hasMyQuorum {
+			shouldFence = true
+		}
+		if active != nil && *active < s.priority {
+			shouldFence = true // higher prio group active
+		}
+
+		now := time.Now()
+		switch {
+		case shouldFence && s.unhealthySince == nil:
+			s.unhealthySince = &now
+			log.Warn("Unhealthy condition detected — starting grace period")
+
+		case shouldFence && s.unhealthySince != nil:
+			if time.Since(*s.unhealthySince) >= s.grace {
+				if s.lastFence == nil || time.Since(*s.lastFence) >= s.cooldown {
+					reason := fmt.Sprintf("unhealthy sustained: brokerHealthy=%v, myQuorum=%v, activeGroup=%v",
+						s.brokerHealthy, s.hasMyQuorum, active)
+					s.mu.Unlock()
+					s.fenceNow(reason)
+					continue
+				}
+			}
+
+		case !shouldFence:
+			if s.unhealthySince != nil {
+				log.Info("Node returned to healthy state")
+			}
+			s.unhealthySince = nil
+		}
+		s.mu.Unlock()
+	}
+}
+
+//
+// ==========================================
+// HEARTBEAT LOOP
+// ==========================================
+//
+
 func sendHeartbeat(node string, conn *net.UDPConn, target *net.UDPAddr, st *State) {
 	healthy := st.checkBrokerHealth()
-
-	// Update gate and metric, like Rust does in heartbeat loop
-	st.stateMu.Lock()
-	st.lastHealth = healthy
-	st.stateMu.Unlock()
+	st.mu.Lock()
+	st.brokerHealthy = healthy
+	st.mu.Unlock()
 
 	if healthy {
 		st.metrics.BrokerHealthy.Set(1)
@@ -368,123 +341,25 @@ func sendHeartbeat(node string, conn *net.UDPConn, target *net.UDPAddr, st *Stat
 	}
 
 	hb := HeartbeatData{Priority: st.priority, Healthy: healthy}
-	msg := Message{
-		Type: "heartbeat",
-		Node: node,
-		TS:   time.Now().Unix(),
-		Data: hb,
-	}
+	msg := Message{Type: "heartbeat", Node: node, TS: time.Now().Unix(), Data: hb}
 	sendMessage(conn, target, &msg)
 	st.updatePeer(node, hb, msg.TS)
 }
 
 //
-// ================================
-// Quorum Evaluation & Fencing
-// ================================
-//
-
-func (s *State) checkAndFence(reason string) {
-	now := time.Now()
-	doFence := false
-
-	s.stateMu.Lock()
-	defer func() {
-		s.stateMu.Unlock()
-		if doFence {
-			log.Errorf("Fencing triggered: %s", reason)
-			s.fenceNode(reason)
-		}
-	}()
-
-	// First time condition hit → start grace timer
-	if !s.errorActive {
-		s.errorActive = true
-		s.lastError = &now
-		log.Warnf("Condition detected: %s (starting grace timer)", reason)
-		return
-	}
-
-	// Still within grace?
-	if s.lastError != nil && now.Sub(*s.lastError) < s.gracePeriod {
-		return
-	}
-
-	// Cooldown?
-	if s.lastFencing != nil && now.Sub(*s.lastFencing) < s.fencingCooldown {
-		return
-	}
-
-	// Trigger
-	s.lastFencing = &now
-	s.errorActive = false
-	s.metrics.FencingActive.Set(1)
-	doFence = true
-}
-
-func (s *State) quorumLoop() {
-	t := time.NewTicker(10 * time.Second)
-	defer t.Stop()
-	for range t.C {
-		counts := s.countHealthy()
-		s.updateMetrics(counts)
-
-		// Determine active group (lowest priority number that meets quorum)
-		var activeGroup *int
-		for p := 1; p <= 10; p++ {
-			if counts[p] >= s.quorumSize {
-				pp := p
-				activeGroup = &pp
-				break
-			}
-		}
-
-		myGroup := s.priority
-
-		if activeGroup != nil {
-			if myGroup == *activeGroup {
-				// our group is active → allow health & de-fence
-				s.defenceNode(fmt.Sprintf("Priority group %d is active", *activeGroup))
-				s.stateMu.Lock()
-				s.lastHealth = true
-				s.stateMu.Unlock()
-				s.metrics.BrokerHealthy.Set(1)
-				s.clearError()
-			} else {
-				// higher-priority (or just other lower number) active → mark unhealthy + fence (with grace/cooldown)
-				s.stateMu.Lock()
-				s.lastHealth = false
-				s.stateMu.Unlock()
-				s.metrics.BrokerHealthy.Set(0)
-				s.checkAndFence(fmt.Sprintf("Higher priority group %d is active", *activeGroup))
-			}
-		} else {
-			// No group has quorum → mark unhealthy + fence
-			log.Warnf("No priority group has quorum; marking group %d as unhealthy", myGroup)
-			s.stateMu.Lock()
-			s.lastHealth = false
-			s.stateMu.Unlock()
-			s.metrics.BrokerHealthy.Set(0)
-			s.checkAndFence("No priority group has quorum")
-		}
-	}
-}
-
-//
-// ================================
-// HTTP Server
-// ================================
+// ==========================================
+// HTTP ENDPOINTS
+// ==========================================
 //
 
 func rootHandler(st *State) http.HandlerFunc {
-	// Root returns 404 "unhealthy" if fenced or gate closed; else 200 "ok".
-	return func(w http.ResponseWriter, r *http.Request) {
-		st.stateMu.Lock()
-		isFenced := (st.isFenced != nil && *st.isFenced)
-		gateOpen := st.lastHealth
-		st.stateMu.Unlock()
+	return func(w http.ResponseWriter, _ *http.Request) {
+		st.mu.Lock()
+		healthy := st.brokerHealthy && st.hasMyQuorum &&
+			(st.activeGroup == nil || *st.activeGroup == st.priority)
+		st.mu.Unlock()
 
-		if isFenced || !gateOpen {
+		if !healthy {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, "unhealthy\n")
 			return
@@ -494,12 +369,12 @@ func rootHandler(st *State) http.HandlerFunc {
 	}
 }
 
-func startHTTP(st *State, httpPort int) {
+func startHTTP(st *State, port int) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/", rootHandler(st))
-	addr := fmt.Sprintf(":%d", httpPort)
 	go func() {
+		addr := fmt.Sprintf(":%d", port)
 		log.Infof("HTTP server listening on %s", addr)
 		if err := http.ListenAndServe(addr, mux); err != nil {
 			log.Fatalf("HTTP server error: %v", err)
@@ -508,9 +383,9 @@ func startHTTP(st *State, httpPort int) {
 }
 
 //
-// ================================
-// UDP Setup
-// ================================
+// ==========================================
+// UDP SETUP + MAIN
+// ==========================================
 //
 
 type udpEndpoints struct {
@@ -520,110 +395,69 @@ type udpEndpoints struct {
 
 func setupUDP(multicast string, port int) (*udpEndpoints, error) {
 	if multicast != "" {
-		// Multicast: join group for listening; also send to group addr.
 		group, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", multicast, port))
 		if err != nil {
-			return nil, fmt.Errorf("resolve multicast: %w", err)
+			return nil, err
 		}
 		conn, err := net.ListenMulticastUDP("udp", nil, group)
 		if err != nil {
-			return nil, fmt.Errorf("listen multicast: %w", err)
+			return nil, err
 		}
 		_ = conn.SetReadBuffer(1 << 20)
-		log.Infof("Joined multicast group %s:%d", multicast, port)
 		return &udpEndpoints{readConn: conn, sendAddr: group}, nil
 	}
-
-	// Broadcast: bind 0.0.0.0:port and send to 255.255.255.255:port
-	bind, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", port))
-	if err != nil {
-		return nil, fmt.Errorf("resolve bind: %w", err)
-	}
+	bind, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", port))
 	conn, err := net.ListenUDP("udp", bind)
 	if err != nil {
-		return nil, fmt.Errorf("listen udp: %w", err)
+		return nil, err
 	}
-	_ = conn.SetReadBuffer(1 << 20)
-	sendAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("255.255.255.255:%d", port))
-	if err != nil {
-		return nil, fmt.Errorf("resolve broadcast: %w", err)
-	}
-	log.Infof("Listening for broadcast on 0.0.0.0:%d", port)
+	sendAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("255.255.255.255:%d", port))
 	return &udpEndpoints{readConn: conn, sendAddr: sendAddr}, nil
 }
 
-//
-// ================================
-// MAIN
-// ================================
-//
-
 func main() {
 	flag.Parse()
-
-	// Validate
 	if flagPriority < 1 {
 		fmt.Fprintln(os.Stderr, "Error: --priority must be >= 1")
-		flag.Usage()
 		os.Exit(1)
 	}
 
-	// Logging
 	if flagDebug {
 		log.SetLevel(log.DebugLevel)
-		log.Debug("Debug logging enabled")
 	} else {
 		log.SetLevel(log.InfoLevel)
 	}
 	log.SetFormatter(&log.TextFormatter{FullTimestamp: true})
 
-	// Metrics + State
 	metrics := newMetrics()
-	state := newState(
-		flagPriority,
-		flagQuorumSize,
-		flagTimeout,
-		flagGracePeriod,
-		flagFencingCooldown,
-		flagHealthURL,
-		metrics,
-	)
+	state := newState(flagPriority, flagQuorumSize, flagTimeout, flagGrace, flagCooldown, flagHealthURL, metrics)
 
 	hostname, _ := os.Hostname()
 	node := fmt.Sprintf("%s-prio%d", hostname, flagPriority)
 
-	// UDP
-	udpEP, err := setupUDP(flagMulticast, flagPort)
+	udp, err := setupUDP(flagMulticast, flagPort)
 	if err != nil {
 		log.Fatalf("UDP setup failed: %v", err)
 	}
-	defer udpEP.readConn.Close()
+	defer udp.readConn.Close()
 
-	// Start listener
-	go listenHeartbeats(udpEP.readConn, state)
+	go listenHeartbeats(udp.readConn, state)
+	go state.quorumLoop()
+	go state.fenceLoop()
+	startHTTP(state, flagHTTPPort)
 
-	// Heartbeat ticker
 	go func() {
-		t := time.NewTicker(flagHeartbeatInterval)
+		t := time.NewTicker(flagHeartbeat)
 		defer t.Stop()
 		for range t.C {
-			sendHeartbeat(node, udpEP.readConn, udpEP.sendAddr, state)
+			sendHeartbeat(node, udp.readConn, udp.sendAddr, state)
 		}
 	}()
 
-	// Quorum loop
-	go state.quorumLoop()
-
-	// HTTP server
-	startHTTP(state, flagHTTPPort)
-
-	// Keep alive forever
 	select {}
 }
 
-// ================================
-// (Optional) Tiny helper to read HTTP body if needed (unused)
-// ================================
+// utility (unused)
 func readAll(r io.Reader) []byte {
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
