@@ -177,7 +177,7 @@ go build -o pulsar-sentinel main.go
 
 ### Enable debug logs
 ```bash
-./pulsar-sentinel -priority 1 --debug
+./pulsar-sentinel -priority 1 -debug
 ```
 
 ---
