@@ -98,17 +98,17 @@ curl http://localhost:3000/
 
 | Flag | Default | Description |
 |------|----------|-------------|
-| `--priority` | *(required)* | Node priority (1 = highest) |
-| `--port` | `3001` | UDP port for heartbeats |
-| `--http-port` | `3000` | Port for Sentinel’s HTTP health endpoint |
-| `--healthcheck` | `http://localhost:8080/admin/v2/brokers/health` | Broker healthcheck URL |
-| `--heartbeat-interval` | `5s` | Interval between heartbeats |
-| `--timeout` | `15s` | Maximum heartbeat age before node is considered dead |
-| `--grace-period` | `20s` | Delay before fencing after a failure is detected |
-| `--fencing-cooldown` | `60s` | Cooldown time between fencing executions |
-| `--quorum-size` | `2` | Minimum number of healthy nodes required per group |
-| `--multicast` | *(empty)* | Multicast group address (e.g., `239.0.0.1`), defaults to broadcast |
-| `--debug` | `false` | Enable detailed logging |
+| `-priority` | *(required)* | Node priority (1 = highest) |
+| `-port` | `3001` | UDP port for heartbeats |
+| `-http-port` | `3000` | Port for Sentinel’s HTTP health endpoint |
+| `-healthcheck` | `http://localhost:8080/admin/v2/brokers/health` | Broker healthcheck URL |
+| `-heartbeat-interval` | `5s` | Interval between heartbeats |
+| `-timeout` | `15s` | Maximum heartbeat age before node is considered dead |
+| `-grace-period` | `20s` | Delay before fencing after a failure is detected |
+| `-fencing-cooldown` | `60s` | Cooldown time between fencing executions |
+| `-quorum-size` | `2` | Minimum number of healthy nodes required per group |
+| `-multicast` | *(empty)* | Multicast group address (e.g., `239.0.0.1`), defaults to broadcast |
+| `-debug` | `false` | Enable detailed logging |
 
 ---
 
@@ -116,7 +116,7 @@ curl http://localhost:3000/
 
 | Variable | Purpose |
 |-----------|----------|
-| `HEALTHCHECK_URL` | Overrides `--healthcheck` flag |
+| `HEALTHCHECK_URL` | Overrides `-healthcheck` flag |
 | `JWT_TOKEN` | Adds Bearer token to the broker healthcheck request |
 | `FENCING_COMMAND` | Command executed when fencing is triggered |
 
@@ -126,12 +126,12 @@ curl http://localhost:3000/
 
 ### Node A (priority 1)
 ```bash
-./pulsar-sentinel --priority 1 --healthcheck http://localhost:8080/health
+./pulsar-sentinel -priority 1 -healthcheck http://localhost:8080/health
 ```
 
 ### Node B (priority 2)
 ```bash
-./pulsar-sentinel --priority 2 --healthcheck http://localhost:8080/health
+./pulsar-sentinel -priority 2 -healthcheck http://localhost:8080/health
 ```
 
 ### Sample Log Output
@@ -172,12 +172,12 @@ go build -o pulsar-sentinel main.go
 
 ### Run
 ```bash
-./pulsar-sentinel --priority 1 --healthcheck http://localhost:8080/health
+./pulsar-sentinel -priority 1 -healthcheck http://localhost:8080/health
 ```
 
 ### Enable debug logs
 ```bash
-./pulsar-sentinel --priority 1 --debug
+./pulsar-sentinel -priority 1 --debug
 ```
 
 ---
@@ -190,7 +190,7 @@ Description=Pulsar Sentinel
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/pulsar-sentinel --priority 1
+ExecStart=/usr/local/bin/pulsar-sentinel -priority 1
 Restart=always
 Environment="HEALTHCHECK_URL=http://localhost:8080/admin/v2/brokers/health"
 Environment="FENCING_COMMAND=ss --kill state established sport = :6651"
