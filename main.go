@@ -65,6 +65,7 @@ var (
 	quorumSize      int
 	debug           bool
 	multicastGroup  string
+	healthcheckURL  string
 )
 
 //
@@ -83,6 +84,7 @@ func parseFlags() {
 	flag.IntVar(&quorumSize, "quorum-size", 2, "Minimum healthy nodes required per group")
 	flag.BoolVar(&debug, "debug", false, "Enable debug logging")
 	flag.StringVar(&multicastGroup, "multicast", "", "Multicast group (e.g. 239.0.0.1). If empty, broadcast is used")
+	flag.StringVar(&healthcheckURL, "healthcheck", "http://localhost:8080/admin/v2/brokers/health", "Healthcheck URL for the local broker")
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(),
@@ -91,6 +93,11 @@ func parseFlags() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	// Allow environment variable override
+	if envURL := os.Getenv("HEALTHCHECK_URL"); envURL != "" {
+		healthcheckURL = envURL
+	}
 
 	if priority < 1 {
 		log.Error("Error: --priority must be >= 1")
@@ -105,6 +112,8 @@ func parseFlags() {
 		log.SetLevel(log.InfoLevel)
 	}
 	log.SetFormatter(&log.TextFormatter{FullTimestamp: true})
+
+	log.Infof("Using broker healthcheck URL: %s", healthcheckURL)
 }
 
 //
@@ -112,13 +121,13 @@ func parseFlags() {
 // Broker Health
 // -------------------------
 
-// checkBrokerHealth queries the local Pulsar broker’s health endpoint.
+// checkBrokerHealth queries the configured broker’s health endpoint.
 // Returns true if HTTP 200 and body "ok" are received.
 func checkBrokerHealth() bool {
 	jwt := os.Getenv("JWT_TOKEN")
 	client := &http.Client{Timeout: 2 * time.Second}
 
-	req, _ := http.NewRequest("GET", "http://localhost:8080/admin/v2/brokers/health", nil)
+	req, _ := http.NewRequest("GET", healthcheckURL, nil)
 	if jwt != "" {
 		req.Header.Set("Authorization", "Bearer "+jwt)
 	}
