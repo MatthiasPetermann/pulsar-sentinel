@@ -21,7 +21,7 @@ import (
 // Cluster Message Format
 // -------------------------
 
-// Message is the generic wrapper format for cluster UDP packets.
+// Message defines the generic wrapper for cluster UDP packets.
 // Currently only "heartbeat" messages are supported.
 type Message struct {
 	Type string          `json:"type"`
@@ -30,7 +30,7 @@ type Message struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// HeartbeatData is the payload of a heartbeat message.
+// HeartbeatData defines the payload of a heartbeat message.
 type HeartbeatData struct {
 	Priority int  `json:"priority"` // group priority (1 = highest)
 	Healthy  bool `json:"healthy"`  // true if the broker is healthy
@@ -154,14 +154,59 @@ func checkBrokerHealth() bool {
 // HTTP Health Endpoint
 // -------------------------
 
-// httpStatusHandler exposes the *local broker health* on "/".
+// evaluateClusterHealth determines whether this node should be considered "active"
+// from a cluster perspective. It returns true if:
+//   - the local priority group maintains quorum, AND
+//   - no higher-priority group currently has quorum.
+func evaluateClusterHealth() bool {
+	now := time.Now().Unix()
+	groupCounts := make(map[int]int)
+
+	// Count healthy peers per priority level
+	peersLock.Lock()
+	for node, hb := range peers {
+		age := now - peersTS[node]
+		if age < int64(timeout.Seconds()) && hb.Healthy {
+			groupCounts[hb.Priority]++
+		}
+	}
+	peersLock.Unlock()
+
+	myCount := groupCounts[priority]
+	if myCount < quorumSize {
+		log.Debugf("Cluster health: group %d lost quorum (%d/%d)", priority, myCount, quorumSize)
+		return false
+	}
+
+	for p := 1; p < priority; p++ {
+		if groupCounts[p] >= quorumSize {
+			log.Debugf("Cluster health: higher priority group %d has quorum (%d/%d)", p, groupCounts[p], quorumSize)
+			return false
+		}
+	}
+
+	return true
+}
+
+// httpStatusHandler exposes the combined health of this node:
+// local broker health + cluster quorum/priority logic.
 func httpStatusHandler(w http.ResponseWriter, r *http.Request) {
-	if checkBrokerHealth() {
+	localHealthy := checkBrokerHealth()
+	clusterHealthy := evaluateClusterHealth()
+
+	if localHealthy && clusterHealthy {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintln(w, "ok")
 	} else {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprintln(w, "fail")
+
+		if !localHealthy {
+			log.Warn("HTTP health: local broker unhealthy")
+		}
+		if !clusterHealthy {
+			log.Warn("HTTP health: cluster quorum or priority violation")
+		}
 	}
 }
 
@@ -248,9 +293,9 @@ func listenHeartbeats(conn *net.UDPConn) {
 // -------------------------
 
 // checkQuorum evaluates cluster state and enforces fencing rules:
-//  1. My group must maintain quorum, otherwise fence.
-//  2. If a higher-priority group has quorum, fence.
-//  3. Otherwise, remain active.
+//   1. My group must maintain quorum, otherwise fence.
+//   2. If a higher-priority group has quorum, fence.
+//   3. Otherwise, remain active.
 func checkQuorum() {
 	now := time.Now().Unix()
 	groupCounts := make(map[int]int)
@@ -267,14 +312,12 @@ func checkQuorum() {
 
 	log.Infof("Current group counts: %+v", groupCounts)
 
-	// Check my own group
 	myCount := groupCounts[priority]
 	if myCount < quorumSize {
 		triggerFence(fmt.Sprintf("Group %d lost quorum (%d/%d)", priority, myCount, quorumSize))
 		return
 	}
 
-	// Check higher-priority groups
 	for p := 1; p < priority; p++ {
 		if groupCounts[p] >= quorumSize {
 			triggerFence(fmt.Sprintf("Higher priority group %d restored quorum (%d/%d)", p, groupCounts[p], quorumSize))
@@ -282,7 +325,6 @@ func checkQuorum() {
 		}
 	}
 
-	// All good
 	resetError()
 }
 
@@ -362,12 +404,11 @@ func main() {
 	hostname, _ := os.Hostname()
 	node := fmt.Sprintf("%s-prio%d", hostname, priority)
 
-	// UDP socket initialization (multicast or broadcast)
+	// Initialize UDP socket (multicast or broadcast)
 	var conn *net.UDPConn
 	var err error
 
 	if multicastGroup != "" {
-		// Multicast
 		addr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", multicastGroup, port))
 		conn, err = net.ListenMulticastUDP("udp", nil, addr)
 		if err != nil {
@@ -375,7 +416,6 @@ func main() {
 		}
 		log.Infof("Joined multicast group %s:%d", multicastGroup, port)
 	} else {
-		// Broadcast
 		addr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", port))
 		conn, err = net.ListenUDP("udp", addr)
 		if err != nil {
