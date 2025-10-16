@@ -59,16 +59,15 @@ export FENCING_COMMAND="ss --kill state established sport = :6651"
 
 By default, it runs `true` (no-op).
 
-> 💡 **Info:** > In setups where an external load balancer distributes 
-traffic across nodes of multiple priority groups but cannot actively 
-drop connections on role change, the fencing action must ensure 
-connection consistency. Since the load balancer will stop routing 
-**new** connections once the healthcheck fails, the fencing command’s 
-job is to **terminate existing TCP sessions** on the broker port (e.g., 
-`6651` for Pulsar TLS). This can be done one-time or periodically 
-using the Linux `ss` tool: ```bash > ss --kill state established 
-sport = :6651 > ``` This guarantees that no stale client connections 
-remain open toward a fenced (inactive) node.
+> 💡 **Info:**  
+> In setups where an external load balancer distributes traffic across nodes of multiple priority groups but cannot actively drop connections on role change,  
+> the fencing action must ensure connection consistency. Since the load balancer will stop routing **new** connections once the healthcheck fails,  
+> the fencing command’s job is to **terminate existing TCP sessions** on the broker port (e.g., `6651` for Pulsar TLS).  
+> This can be done one-time or periodically using the Linux `ss` tool:  
+> ```bash
+> ss --kill state established sport = :6651
+> ```  
+> This guarantees that no stale client connections remain open toward a fenced (inactive) node.
 
 ---
 
