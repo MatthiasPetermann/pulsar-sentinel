@@ -55,18 +55,18 @@ var (
 	errorActive bool
 
 	// CLI flags
-	priority               int
-	port                   int
-	httpPort               int
-	heartbeatIntvl         time.Duration
-	brokerHealthCheckIntvl time.Duration
-	timeout                time.Duration
-	gracePeriod            time.Duration
-	fencingCooldown        time.Duration
-	quorumSize             int
-	debug                  bool
-	multicastGroup         string
-	healthcheckURL         string
+	priority         int
+	port             int
+	httpPort         int
+	heartbeatIntvl   time.Duration
+	healthCheckIntvl time.Duration
+	timeout          time.Duration
+	gracePeriod      time.Duration
+	fencingCooldown  time.Duration
+	quorumSize       int
+	debug            bool
+	multicastGroup   string
+	healthcheckURL   string
 
 	brokerHealthy     bool
 	brokerHealthyLock sync.RWMutex
@@ -82,7 +82,7 @@ func parseFlags() {
 	flag.IntVar(&port, "port", 3001, "UDP port for heartbeats")
 	flag.IntVar(&httpPort, "http-port", 3000, "HTTP port for health endpoint")
 	flag.DurationVar(&heartbeatIntvl, "heartbeat-interval", 5*time.Second, "Interval between heartbeats")
-	flag.DurationVar(&brokerHealthCheckIntvl, "broker-healthcheck-interval", 15*time.Second, "Interval for asynchronous broker health check")
+	flag.DurationVar(&healthCheckIntvl, "healthcheck-interval", 15*time.Second, "Interval for asynchronous broker health check")
 	flag.DurationVar(&timeout, "timeout", 15*time.Second, "Max age of a heartbeat before node considered dead")
 	flag.DurationVar(&gracePeriod, "grace-period", 20*time.Second, "How long a failure must persist before fencing")
 	flag.DurationVar(&fencingCooldown, "fencing-cooldown", 60*time.Second, "Cooldown between fencing actions")
@@ -119,7 +119,7 @@ func parseFlags() {
 	log.SetFormatter(&log.TextFormatter{FullTimestamp: true})
 
 	log.Infof("Using broker healthcheck URL: %s", healthcheckURL)
-	log.Infof("Asynchronous broker healthcheck interval: %s", brokerHealthCheckIntvl)
+	log.Infof("Asynchronous broker healthcheck interval: %s", healthCheckIntvl)
 }
 
 //
@@ -184,7 +184,7 @@ func startBrokerHealthChecker() {
 	setBrokerHealth(performBrokerHealthCheck())
 	log.Infof("Initial broker health status: %t", getBrokerHealth())
 
-	ticker := time.NewTicker(brokerHealthCheckIntvl)
+	ticker := time.NewTicker(healthCheckIntvl)
 	go func() {
 		for range ticker.C {
 			newStatus := performBrokerHealthCheck()
