@@ -1,1 +1,3 @@
 pulsar-sentinel
+dist
+*.tar.gz
